@@ -7,7 +7,7 @@ autenticação com o token do usuário ME e ligação ao agente pelo Genius Back
 | Tool | O que faz |
 |---|---|
 | `ping` | Devolve `pong`, a mensagem enviada, a versão e a hora do servidor. |
-| `quem_sou_eu` | Mostra o usuário do token que o Genius repassou (formato, usuário, validade, claims de identificação e cabeçalhos `X-ME-*`). Nunca devolve o token inteiro. |
+| `quem_sou_eu` | Mostra o usuário do token que o Genius repassou (formato, usuário, validade, claims de identificação e cabeçalhos `X-ME-*`). Serve também para diagnóstico técnico do token: o bloco `token` traz `emissor_iss`, `audiencia_aud`, `azp`, `client_id`, `algoritmo`, `kid`, `typ`, `emitido_em`, `expira_em`, `escopos` e `nomes_das_claims` (só os nomes). Nunca devolve o token inteiro, um segmento dele ou a assinatura. |
 | `esg_itens_do_pedido` | Passo 1 da estimativa de CO2. Lê o pedido, a requisição ou a cotação no ME-DataHub e devolve fornecedor, local de entrega e itens. |
 | `esg_estimar_co2_do_pedido` | Passo 2. Recebe o NAICS e o peso de cada item (classificados pelo Genius) e calcula kg CO2e de produto e de transporte, com as premissas. |
 | `esg_recomendar_fornecedores` | Busca fornecedores alternativos para os itens de um pedido, requisição ou cotação no recomendador do ME-DataHub e reordena a lista pelo CO2 do frete (distância até o local de entrega). |
@@ -116,6 +116,35 @@ Rotas: `POST /mcp` (MCP via Streamable HTTP, sem estado) e `GET /healthz`.
 > ⚠️ A assinatura do JWT **não** é verificada aqui (`internal/token`). As tools de CO2 **confiam na claim de tenant** desse token para filtrar os pedidos. Limitação conhecida do MVP: quem conhecer a URL do MCP e montar um JWT com o tenant de outra empresa consegue ler pedidos dela. Antes de usar fora do hackathon, valide a assinatura contra o JWKS do IdP da ME.
 
 Nenhum segredo fica no código nem no repositório. O token chega a cada chamada e não é gravado em log.
+
+### Diagnóstico do token
+
+Para saber por que outro MCP ou API recusa (401) o token que o Genius repassa, compare o que ele exige (emissor, audiência, algoritmo) com o que chega aqui. A tool `quem_sou_eu` lê o cabeçalho e o payload do JWT e devolve o bloco `token`:
+
+| Campo | Origem no token |
+|---|---|
+| `formato` | `jwt` ou `opaco`. No token opaco, é o único campo do bloco. |
+| `emissor_iss` | claim `iss` |
+| `audiencia_aud` | claim `aud`, sempre como lista (o token pode trazer string ou array) |
+| `azp`, `client_id` | claims de mesmo nome |
+| `algoritmo`, `kid`, `typ` | `alg`, `kid` e `typ` do cabeçalho do JWT |
+| `emitido_em`, `expira_em` | claims `iat` e `exp`, em RFC3339 UTC |
+| `escopos` | claim `scope` |
+| `nomes_das_claims` | nome de todas as claims do payload, em ordem alfabética, **sem os valores** |
+
+Campo que não existe no token é omitido. O campo `como_responder` pede ao Genius que mostre cada campo no formato `nome = valor`, sem resumir.
+
+**Log `token_diagnostico`.** O modelo do Genius pode resumir a resposta mesmo assim. Por isso, toda chamada de `quem_sou_eu` grava uma linha de log com os mesmos metadados, e esse é o caminho garantido para lê-los:
+
+1. No Genius, peça "quem sou eu?".
+2. No Railway, abra o serviço → **Deployments** → deploy ativo → **Deploy Logs** (ou a aba **Observability → Logs**) e filtre por `token_diagnostico`. Pela CLI: `railway logs | grep token_diagnostico`.
+3. A linha é um JSON com `formato`, `iss`, `aud`, `azp`, `client_id`, `alg`, `kid`, `typ`, `exp` e `correlation_id`:
+
+```json
+{"time":"…","level":"INFO","msg":"token_diagnostico","formato":"jwt","iss":"…","aud":["…"],"azp":"…","client_id":"…","alg":"RS256","kid":"…","typ":"JWT","exp":"2026-12-07T15:00:00Z","correlation_id":"…"}
+```
+
+O `correlation_id` é o cabeçalho `X-ME-CORRELATION-ID` da chamada: serve para casar a linha com a conversa no Genius. Campo ausente no token sai vazio (`""` ou `[]`); `formato` = `ausente` indica chamada sem token (`AUTH_MODE=off`). O log não traz o token, nenhum segmento dele, a assinatura, nem dado pessoal (usuário, nome, e-mail).
 
 ## Rodar localmente
 
