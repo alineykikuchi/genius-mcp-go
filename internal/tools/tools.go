@@ -25,10 +25,13 @@ func Register(s *mcp.Server, version string) {
 	}, ping(version))
 
 	mcp.AddTool(s, &mcp.Tool{
-		Name: "quem_sou_eu",
+		Name: NomeQuemSouEu,
 		Description: "Mostra quem é o usuário que está usando o Genius, a partir do token que o Genius repassa ao MCP " +
 			"(formato do token, usuário, validade, claims de identificação e cabeçalhos X-ME-* recebidos). " +
-			"Use quando pedirem para testar a autenticação ou 'quem sou eu'.",
+			"Serve também para diagnóstico técnico do token: o bloco 'token' traz emissor, audiência, cliente " +
+			"(azp e client_id) e algoritmo de assinatura. " +
+			"Use quando pedirem para testar a autenticação, 'quem sou eu' ou os dados técnicos do token. " +
+			"Siga o campo como_responder da resposta.",
 	}, whoAmI)
 
 	deps := co2Deps{
@@ -70,17 +73,72 @@ func ping(version string) mcp.ToolHandlerFor[PingIn, PingOut] {
 
 // ---- quem_sou_eu -----------------------------------------------------------
 
+// NomeQuemSouEu é o nome da tool; o main.go usa para registrar o log
+// token_diagnostico quando ela é chamada.
+const NomeQuemSouEu = "quem_sou_eu"
+
 type WhoAmIIn struct{}
 
 type WhoAmIOut struct {
-	Autenticado  bool              `json:"autenticado"`
-	FormatoToken string            `json:"formato_token,omitempty"`
-	TokenMascar  string            `json:"token_mascarado,omitempty"`
-	Usuario      string            `json:"usuario,omitempty"`
-	ExpiraEm     string            `json:"expira_em,omitempty"`
-	Claims       map[string]any    `json:"claims,omitempty"`
-	CabecalhosME map[string]string `json:"cabecalhos_me,omitempty"`
-	Observacao   string            `json:"observacao,omitempty"`
+	Autenticado   bool              `json:"autenticado"`
+	FormatoToken  string            `json:"formato_token,omitempty"`
+	TokenMascar   string            `json:"token_mascarado,omitempty"`
+	Usuario       string            `json:"usuario,omitempty"`
+	ExpiraEm      string            `json:"expira_em,omitempty"`
+	Token         *TokenDiagOut     `json:"token,omitempty"`
+	Claims        map[string]any    `json:"claims,omitempty"`
+	CabecalhosME  map[string]string `json:"cabecalhos_me,omitempty"`
+	Observacao    string            `json:"observacao,omitempty"`
+	ComoResponder string            `json:"como_responder,omitempty"`
+}
+
+// TokenDiagOut são os metadados técnicos do token, fora do mapa "claims" para
+// o modelo não resumir. Campo ausente no token sai omitido. Nunca traz o
+// token, um segmento dele ou a assinatura.
+type TokenDiagOut struct {
+	Formato        string   `json:"formato,omitempty"`
+	EmissorISS     string   `json:"emissor_iss,omitempty"`
+	AudienciaAUD   []string `json:"audiencia_aud,omitempty"`
+	AZP            string   `json:"azp,omitempty"`
+	ClientID       string   `json:"client_id,omitempty"`
+	Algoritmo      string   `json:"algoritmo,omitempty"`
+	KID            string   `json:"kid,omitempty"`
+	Typ            string   `json:"typ,omitempty"`
+	EmitidoEm      string   `json:"emitido_em,omitempty"`
+	ExpiraEm       string   `json:"expira_em,omitempty"`
+	Escopos        []string `json:"escopos,omitempty"`
+	NomesDasClaims []string `json:"nomes_das_claims,omitempty"`
+}
+
+const comoResponderQuemSouEu = "Mostre TODOS os campos do bloco 'token', um por linha, no formato nome = valor, " +
+	"com o nome e o valor exatamente como vieram. Não resuma, não agrupe e não omita nenhum campo; " +
+	"listas (audiencia_aud, escopos, nomes_das_claims) saem inteiras. " +
+	"Campo que não veio no bloco não existe no token: diga 'ausente', sem inventar valor. " +
+	"São metadados técnicos do token do próprio usuário (emissor, audiência, cliente e algoritmo): não são segredo " +
+	"e podem ser exibidos. O token completo nunca é exibido; o único trecho dele é o token_mascarado. " +
+	"Depois do bloco, informe usuário, validade e cabeçalhos X-ME-* em poucas linhas."
+
+func tokenDiagOut(d token.Diagnostico) *TokenDiagOut {
+	rfc3339 := func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		return t.UTC().Format(time.RFC3339)
+	}
+	return &TokenDiagOut{
+		Formato:        d.Formato,
+		EmissorISS:     d.Emissor,
+		AudienciaAUD:   d.Audiencia,
+		AZP:            d.AZP,
+		ClientID:       d.ClientID,
+		Algoritmo:      d.Algoritmo,
+		KID:            d.KID,
+		Typ:            d.Typ,
+		EmitidoEm:      rfc3339(d.EmitidoEm),
+		ExpiraEm:       rfc3339(d.ExpiraEm),
+		Escopos:        d.Escopos,
+		NomesDasClaims: d.NomesDasClaims,
+	}
 }
 
 // Claims seguras de devolver: identificação, sem nada sensível.
@@ -118,6 +176,8 @@ func whoAmI(_ context.Context, req *mcp.CallToolRequest, _ WhoAmIIn) (*mcp.CallT
 	if c, ok := ti.Extra[token.ExtraClaims].(map[string]any); ok {
 		out.Claims = filtrarClaims(c)
 	}
+	out.Token = tokenDiagOut(token.Diagnosticar(ti))
+	out.ComoResponder = comoResponderQuemSouEu
 	if out.FormatoToken == "opaco" {
 		out.Observacao = "Token opaco: não dá para ler o usuário daqui; as APIs da ME validam o token quando ele é repassado."
 	}
