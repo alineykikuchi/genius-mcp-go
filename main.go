@@ -64,6 +64,7 @@ func main() {
 func newMux(authMode string, log *slog.Logger) http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: "genius-mcp-go", Version: version}, nil)
 	tools.Register(server, version)
+	server.AddReceivingMiddleware(logTokenDiagnostico(log))
 
 	var mcpHandler http.Handler = mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server },
@@ -99,6 +100,51 @@ func logRequests(next http.Handler, log *slog.Logger) http.Handler {
 			"correlation_id", r.Header.Get("X-ME-CORRELATION-ID"),
 		)
 	})
+}
+
+// logTokenDiagnostico registra a linha "token_diagnostico" a cada chamada da
+// tool quem_sou_eu: é o caminho garantido para ler os metadados do token no
+// Railway, mesmo quando o modelo do Genius resume a resposta da tool.
+//
+// Só metadados técnicos. Nunca registra o token, um segmento dele, a
+// assinatura, nem dado pessoal (sub, nome, e-mail).
+func logTokenDiagnostico(log *slog.Logger) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if p, ok := req.GetParams().(*mcp.CallToolParamsRaw); ok && p.Name == tools.NomeQuemSouEu {
+				var d token.Diagnostico
+				correlationID := ""
+				if extra := req.GetExtra(); extra != nil {
+					d = token.Diagnosticar(extra.TokenInfo)
+					correlationID = extra.Header.Get("X-ME-CORRELATION-ID")
+				}
+				formato, exp := d.Formato, ""
+				if formato == "" {
+					formato = "ausente" // chamada sem token (AUTH_MODE=off)
+				}
+				if !d.ExpiraEm.IsZero() {
+					exp = d.ExpiraEm.UTC().Format(time.RFC3339)
+				}
+				aud := d.Audiencia
+				if aud == nil {
+					aud = []string{}
+				}
+				log.Info("token_diagnostico",
+					"formato", formato,
+					"iss", d.Emissor,
+					"aud", aud,
+					"azp", d.AZP,
+					"client_id", d.ClientID,
+					"alg", d.Algoritmo,
+					"kid", d.KID,
+					"typ", d.Typ,
+					"exp", exp,
+					"correlation_id", correlationID,
+				)
+			}
+			return next(ctx, method, req)
+		}
+	}
 }
 
 type statusRecorder struct {
