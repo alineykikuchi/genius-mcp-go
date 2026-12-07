@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ const (
 	ExtraClaims = "claims"
 	ExtraRaw    = "raw"
 	ExtraFormat = "format" // "jwt" ou "opaco"
+	ExtraHeader = "header" // map[string]string com alg, kid e typ do cabeçalho do JWT
 )
 
 // Verifier é um auth.TokenVerifier que aceita JWT (lendo as claims) ou token
@@ -48,6 +50,9 @@ func Verifier(_ context.Context, raw string, _ *http.Request) (*auth.TokenInfo, 
 	}
 	info.Extra[ExtraFormat] = "jwt"
 	info.Extra[ExtraClaims] = claims
+	if h := decodeHeader(parts[0]); len(h) > 0 {
+		info.Extra[ExtraHeader] = h
+	}
 
 	if exp, ok := numberClaim(claims, "exp"); ok {
 		info.Expiration = time.Unix(int64(exp), 0)
@@ -72,6 +77,94 @@ func decodeClaims(seg string) (map[string]any, error) {
 		return nil, err
 	}
 	return claims, nil
+}
+
+// decodeHeader lê o cabeçalho do JWT (primeiro segmento) e guarda só alg, kid
+// e typ. Cabeçalho ilegível não recusa o token: o diagnóstico sai sem esses
+// campos, e a decisão de aceitar continua sendo a do payload.
+func decodeHeader(seg string) map[string]string {
+	h, err := decodeClaims(seg)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, k := range []string{"alg", "kid", "typ"} {
+		if v, ok := h[k].(string); ok && v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// Diagnostico reúne os metadados técnicos do token: quem emitiu, para quem e
+// como foi assinado. Não traz o token, nenhum segmento dele nem a assinatura.
+// Campo ausente no token fica vazio.
+type Diagnostico struct {
+	Formato        string // "jwt" ou "opaco"
+	Emissor        string // iss
+	Audiencia      []string
+	AZP            string
+	ClientID       string
+	Algoritmo      string // alg do cabeçalho
+	KID            string
+	Typ            string
+	EmitidoEm      time.Time // iat
+	ExpiraEm       time.Time // exp
+	Escopos        []string
+	NomesDasClaims []string // só os nomes, em ordem alfabética, sem valores
+}
+
+// Diagnosticar monta o Diagnostico a partir do que o Verifier guardou.
+func Diagnosticar(ti *auth.TokenInfo) Diagnostico {
+	var d Diagnostico
+	if ti == nil {
+		return d
+	}
+	d.Formato, _ = ti.Extra[ExtraFormat].(string)
+	d.Escopos = ti.Scopes
+	d.ExpiraEm = ti.Expiration
+
+	if h, ok := ti.Extra[ExtraHeader].(map[string]string); ok {
+		d.Algoritmo, d.KID, d.Typ = h["alg"], h["kid"], h["typ"]
+	}
+	claims, ok := ti.Extra[ExtraClaims].(map[string]any)
+	if !ok {
+		return d
+	}
+	d.Emissor, _ = claims["iss"].(string)
+	d.AZP, _ = claims["azp"].(string)
+	d.ClientID, _ = claims["client_id"].(string)
+	d.Audiencia = audience(claims)
+	if iat, ok := numberClaim(claims, "iat"); ok {
+		d.EmitidoEm = time.Unix(int64(iat), 0)
+	}
+	d.NomesDasClaims = make([]string, 0, len(claims))
+	for k := range claims {
+		d.NomesDasClaims = append(d.NomesDasClaims, k)
+	}
+	sort.Strings(d.NomesDasClaims)
+	return d
+}
+
+// audience lê a claim aud, que pode vir como string ou como lista.
+func audience(c map[string]any) []string {
+	switch v := c["aud"].(type) {
+	case string:
+		if v != "" {
+			return []string{v}
+		}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, a := range v {
+			if s, ok := a.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
 }
 
 func numberClaim(c map[string]any, k string) (float64, bool) {
